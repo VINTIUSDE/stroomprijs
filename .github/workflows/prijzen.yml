@@ -1,0 +1,45 @@
+name: Prijzen ophalen
+
+on:
+  schedule:
+    - cron: '*/15 11-17 * * *'   # middag (UTC): elk kwartier, voor de prijzen van morgen
+    - cron: '23 * * * *'         # verder elk uur
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['tools/**', '.github/workflows/**', 'icons/*.b64']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: prijzen
+  cancel-in-progress: false
+
+jobs:
+  ophalen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Iconen klaarzetten
+        run: |
+          for f in icons/*.b64; do
+            png="${f%.b64}.png"
+            [ -f "$png" ] || base64 -d "$f" > "$png"
+          done
+      - name: Prijzen ophalen
+        run: python tools/ophalen.py
+      - name: Opslaan
+        run: |
+          git config user.name "stroomprijs-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A data icons
+          if git diff --cached --quiet; then
+            echo "Niets nieuws"
+          else
+            git commit -m "Prijzen bijgewerkt $(TZ=Europe/Amsterdam date '+%Y-%m-%d %H:%M')"
+            git push
+          fi
