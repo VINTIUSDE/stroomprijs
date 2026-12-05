@@ -30,16 +30,28 @@ svg:focus-visible,button:focus-visible{outline:2px solid var(--active)}.grid{str
 main{padding-top:max(18px,env(safe-area-inset-top));padding-bottom:max(14px,env(safe-area-inset-bottom))}
 #laden{padding:40px 0;text-align:center;color:var(--muted)}
 @media(max-width:460px){header{flex-wrap:wrap}header>div:first-child{flex-basis:100%}.nav{flex:1}.nav #today{flex:1}main{padding-left:14px;padding-right:14px}}
+.profiles{display:flex;gap:6px;align-items:center;margin-top:12px}.profiles .switch{flex:1;overflow-x:auto;scrollbar-width:none}.profiles .switch button{white-space:nowrap}
+#gear{font-size:17px;padding:4px 9px;background:var(--rail);border-radius:8px}
+#detail{font-size:11px;color:var(--muted);margin-top:4px;min-height:14px}
+dialog{border:0;border-radius:14px;padding:0;background:var(--paper);color:var(--ink);width:min(440px,94vw);max-height:88vh;box-shadow:0 10px 40px #0005}
+dialog::backdrop{background:#0006}.dlg{padding:16px 18px 18px;overflow:auto;max-height:88vh}.dlg h2{font-size:16px;margin:0 0 10px}
+.dlg label{display:block;font-size:12px;color:var(--muted);margin:10px 0 3px}.dlg input[type=text],.dlg input[type=number],.dlg select{width:100%;font:inherit;font-size:15px;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:var(--paper);color:var(--ink)}
+.dlg .row{display:flex;gap:8px;align-items:center}.dlg .row label{margin:0;color:var(--ink);font-size:13px}.dlg .note{font-size:11px;color:var(--muted);margin-top:4px;line-height:1.4}.dlg .note.warn{color:var(--now)}
+.dlg .actions{display:flex;justify-content:space-between;gap:8px;margin-top:16px}.dlg .actions button{background:var(--rail);color:var(--ink);padding:8px 12px}.dlg .actions .primary{background:var(--active);color:var(--paper)}
+.dlg .list button{display:block;width:100%;text-align:left;background:var(--rail);color:var(--ink);margin:5px 0;padding:9px 11px;font-size:14px}
 </style>
 </head>
 <body>
 <main>
 <header><div><h1>Stroomprijs Nederland</h1><div id="date"></div></div><div class="switch nav" aria-label="Dag"><button id="prev" aria-label="Vorige dag" title="Vorige dag (Shift + ←)">‹</button><button id="today" aria-pressed="true" title="Terug naar vandaag">Vandaag</button><button id="next" aria-label="Volgende dag" title="Volgende dag (Shift + →)">›</button></div><div class="switch" aria-label="Tijdvak"><button id="quarter" aria-pressed="true">Kwartier</button><button id="hour" aria-pressed="false">Uur</button></div></header>
+<div class="profiles"><div class="switch" id="plist" aria-label="Prijs"></div><button id="gear" aria-label="Profielen instellen" title="Profielen instellen">⚙︎</button></div>
+<div id="detail"></div>
+<dialog id="dlg"><div class="dlg" id="dlgbody"></div></dialog>
 <div id="laden">Prijzen laden…</div>
 <div class="top"><div><span class="amount" id="price"></span><span class="unit">ct/kWh</span></div><span id="interval"></span></div>
-<svg id="chart" viewBox="0 0 570 155" role="group" aria-label="Kale beursprijzen. Beweeg over de grafiek of gebruik de pijltjestoetsen." tabindex="0"></svg>
+<svg id="chart" viewBox="0 0 570 155" role="group" aria-label="Stroomprijzen. Beweeg over de grafiek of gebruik de pijltjestoetsen." tabindex="0"></svg>
 <div class="stats"><span>Laagste<b id="low"></b></span><span>Daggemiddelde<b id="mean"></b></span><span>Hoogste<b id="high"></b></span></div>
-<footer><span>Excl. btw, energiebelasting en opslag</span><span>Bundesnetzagentur | SMARD.de via Fraunhofer ISE · CC BY 4.0</span><span id="status"></span></footer>
+<footer><span id="incl">Excl. btw, energiebelasting en opslag</span><span>Bundesnetzagentur | SMARD.de via Fraunhofer ISE · CC BY 4.0</span><span id="status"></span></footer>
 </main>
 <script>
 'use strict';
@@ -95,10 +107,109 @@ function updateStatus(){
   else if(dayIdx===data.days.length-1 && diff===0 && t<end && new Date().getHours()>=13) msg='Prijzen voor morgen nog niet bekend';
   $('status').textContent=msg;
 }
+// ---- Profielen: kale prijs of all-in volgens contract ----
+// Energiebelasting elektriciteit, euro/kWh excl. btw.
+// 2026: Belastingdienst. 2027: voorstel Belastingplan 2027 (fiscale sleuteltabel), nog niet definitief.
+const EB = {
+  2026: {s1:0.09161, s2:0.06671, s3:0.03735, bron:'Belastingdienst, tarieven 2026'},
+  2027: {s1:0.08802, s2:0.0678, s3:0.0378, bron:'Belastingplan 2027 (voorstel, nog niet definitief)'}
+};
+const SCHIJVEN = {s1:'0 t/m 10.000 kWh per jaar (huishoudens, klein zakelijk)', s2:'10.001 t/m 50.000 kWh per jaar', s3:'50.001 kWh t/m 10 miljoen kWh per jaar', s0:'Geen energiebelasting rekenen'};
+// Opslag (inkoopvergoeding) per leverancier in ct/kWh, zoals gevonden op 2026-12-02. Altijd controleren op je eigen contract.
+const LEVERANCIERS = {
+  eigen:      {naam:'Eigen opslag invullen', ct:null, incl:true, bron:''},
+  zonneplan:  {naam:'Zonneplan', ct:2.00, incl:true, bron:'zonneplan.nl: 2 ct/kWh incl. btw (gezien 2026-12-02)'},
+  nextenergy: {naam:'NextEnergy', ct:2.10, incl:true, bron:'nextenergy.nl: 2,1 ct/kWh incl. btw (gezien 2026-12-02)'},
+  vandebron:  {naam:'Vandebron', ct:2.00, incl:true, bron:'vandebron.nl rekenvoorbeeld: € 0,02 per kWh, btw niet vermeld. Controleren.'},
+  anwb:       {naam:'ANWB Energie', ct:1.80, incl:true, bron:'Vergelijkers (okt 2026): 1,80 ct incl. btw. Let op: salderingswijzer.nl noemt € 0,0149 (nov 2026). Controleren.'},
+  tibber:     {naam:'Tibber', ct:1.80, incl:true, bron:'Vergelijkers (okt 2026): 1,80 ct, btw niet vermeld. Let op: andere bronnen noemen 2,48 ct. Controleren.'},
+  frank:      {naam:'Frank Energie', ct:1.82, incl:true, bron:'Vergelijkers (okt 2026): 1,82 ct, btw niet vermeld. Let op: ecohandel.nl noemt 1,75 ct incl. btw (jun 2026). Controleren.'}
+};
+const STD_PROFIELEN = [
+  {id:'kaal', naam:'Kaal', type:'kaal'},
+  {id:'thuis', naam:'Thuis', type:'dynamisch', lev:'eigen', ct:null, incl:true, btw:true, schijf:'s1', extra:0},
+  {id:'werk', naam:'Werk', type:'dynamisch', lev:'eigen', ct:null, incl:false, btw:false, schijf:'s1', extra:0}
+];
+const store = {get(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v):d;}catch(e){return d;}}, set(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){}}};
+let profielen = store.get('profielen', STD_PROFIELEN), actief = store.get('actief', 'kaal');
+if(!profielen.find(p=>p.id===actief)) actief='kaal';
+const prof = () => profielen.find(p=>p.id===actief) || profielen[0];
+function ebVoor(t){ const y=Number(zoneDay.format(t*1000).slice(0,4)); return EB[y] || EB[Object.keys(EB).filter(k=>k<=y).pop()||2026]; }
+// kaal: ct/kWh excl. btw (beurs). Resultaat in ct/kWh.
+function prijs(kaal, t){
+  const p=prof();
+  if(p.type==='kaal') return kaal;
+  if(p.type==='vast') return p.vast ?? kaal;
+  const btw = p.btw ? 1.21 : 1;
+  let opslag = p.ct ?? 0; if(p.incl) opslag = opslag/1.21;   // opslag terugrekenen naar excl. btw
+  const eb = p.schijf==='s0' ? 0 : ebVoor(t)[p.schijf||'s1']*100;
+  return (kaal + opslag + eb + (p.extra||0)) * btw;
+}
+function profielTekst(){
+  const p=prof();
+  if(p.type==='kaal') return ['Kale beursprijs','Excl. btw, energiebelasting en opslag'];
+  if(p.type==='vast') return [p.naam+' · vast tarief '+(p.vast!=null?fmt.format(p.vast)+' ct':'(nog invullen)'),'Vast tarief zoals ingevuld'];
+  const lev=LEVERANCIERS[p.lev]||LEVERANCIERS.eigen;
+  const delen=[(p.lev==='eigen'?'':lev.naam+' · ')+'opslag '+(p.ct==null?'niet ingevuld':fmt.format(p.ct)+' ct '+(p.incl?'incl.':'excl.')+' btw')];
+  delen.push(p.schijf==='s0'?'zonder energiebelasting':'energiebelasting '+(p.schijf==='s1'?'schijf 1':p.schijf==='s2'?'schijf 2':'schijf 3'));
+  delen.push(p.btw?'incl. 21% btw':'excl. btw');
+  if(p.extra) delen.push('extra '+fmt.format(p.extra)+' ct');
+  return [delen.join(' · '), (p.btw?'Incl. btw':'Excl. btw')+', energiebelasting en opslag · excl. vaste kosten, netbeheer en vermindering energiebelasting'];
+}
+function tekenProfielen(){
+  const box=$('plist'); box.replaceChildren();
+  for(const p of profielen){ const b=document.createElement('button'); b.textContent=p.naam; b.setAttribute('aria-pressed',p.id===actief); b.onclick=()=>{actief=p.id;store.set('actief',actief);tekenProfielen();draw();}; box.appendChild(b); }
+  const [d,inc]=profielTekst(); $('detail').textContent=d; $('incl').textContent=inc;
+  const p=prof(); if(p.type==='dynamisch'&&p.ct==null) $('detail').textContent+=' · tik op ⚙︎ om je opslag in te vullen';
+}
+function el(tag,props,kids){const n=document.createElement(tag);Object.assign(n,props||{});(kids||[]).forEach(k=>n.append(k));return n;}
+function openLijst(){
+  const body=$('dlgbody'); body.replaceChildren(el('h2',{textContent:'Profielen'}));
+  const list=el('div',{className:'list'});
+  profielen.forEach(p=>list.append(el('button',{textContent:p.naam+(p.type==='kaal'?' · kale beursprijs':''),onclick:()=>p.type==='kaal'?null:openProfiel(p)})));
+  body.append(list, el('div',{className:'note',textContent:'Profielen worden alleen op dit apparaat bewaard.'}));
+  body.append(el('div',{className:'actions'},[
+    el('button',{textContent:'+ Nieuw profiel',onclick:()=>{const p={id:'p'+Date.now(),naam:'Nieuw',type:'dynamisch',lev:'eigen',ct:null,incl:true,btw:true,schijf:'s1',extra:0};profielen.push(p);openProfiel(p,true);}}),
+    el('button',{className:'primary',textContent:'Klaar',onclick:()=>$('dlg').close()})]));
+  if(!$('dlg').open) $('dlg').showModal();
+}
+function openProfiel(p,nieuw){
+  const body=$('dlgbody'); body.replaceChildren(el('h2',{textContent:'Profiel bewerken'}));
+  const naam=el('input',{type:'text',value:p.naam,maxLength:16});
+  const type=el('select',{},[el('option',{value:'dynamisch',textContent:'Dynamisch contract (beursprijs + opslag)'}),el('option',{value:'vast',textContent:'Vast of variabel tarief'})]); type.value=p.type;
+  const levSel=el('select',{}, Object.entries(LEVERANCIERS).map(([k,v])=>el('option',{value:k,textContent:v.naam}))); levSel.value=p.lev||'eigen';
+  const ct=el('input',{type:'number',step:'0.001',inputMode:'decimal',value:p.ct??'',placeholder:'bijv. uit je contract'});
+  const incl=el('input',{type:'checkbox',checked:!!p.incl,id:'f_incl'});
+  const btw=el('input',{type:'checkbox',checked:!!p.btw,id:'f_btw'});
+  const schijf=el('select',{},Object.entries(SCHIJVEN).map(([k,v])=>el('option',{value:k,textContent:v}))); schijf.value=p.schijf||'s1';
+  const extra=el('input',{type:'number',step:'0.001',inputMode:'decimal',value:p.extra||''});
+  const vast=el('input',{type:'number',step:'0.001',inputMode:'decimal',value:p.vast??''});
+  const bron=el('div',{className:'note'});
+  const ebNote=el('div',{className:'note',textContent:'Bron: '+EB[2026].bron+'; vanaf 2027: '+EB[2027].bron+'.'});
+  const dyn=el('div',{},[el('label',{textContent:'Leverancier'}),levSel,bron,el('label',{textContent:'Opslag / inkoopvergoeding (ct per kWh)'}),ct,
+    el('div',{className:'row',style:'margin-top:6px'},[incl,el('label',{htmlFor:'f_incl',textContent:'Dit bedrag is inclusief btw'})]),
+    el('label',{textContent:'Energiebelasting'}),schijf,ebNote,
+    el('div',{className:'row',style:'margin-top:10px'},[btw,el('label',{htmlFor:'f_btw',textContent:'21% btw meerekenen (uit voor zakelijk, als je btw verrekent)'})]),
+    el('label',{textContent:'Extra per kWh, excl. btw (optioneel, ct)'}),extra]);
+  const vst=el('div',{},[el('label',{textContent:'Tarief per kWh, alles inbegrepen (ct)'}),vast,el('div',{className:'note',textContent:'Bij een vast of variabel contract is de prijs elk kwartier hetzelfde. De grafiek wordt dan een vlakke lijn; handig om te vergelijken met de dynamische prijzen.'})]);
+  const toon=()=>{dyn.hidden=type.value!=='dynamisch';vst.hidden=type.value!=='vast';const l=LEVERANCIERS[levSel.value];bron.textContent=l.bron;bron.className='note'+(/Controleren/.test(l.bron)?' warn':'');};
+  levSel.onchange=()=>{const l=LEVERANCIERS[levSel.value]; if(l.ct!=null){ct.value=l.ct;incl.checked=l.incl;} toon();};
+  type.onchange=toon; toon();
+  const num=v=>{if(v===''||v==null)return null;const n=parseFloat(String(v).replace(',','.'));return isFinite(n)?n:null;};
+  body.append(el('label',{textContent:'Naam'}),naam,el('label',{textContent:'Soort contract'}),type,dyn,vst);
+  body.append(el('div',{className:'actions'},[
+    el('button',{textContent:nieuw?'Annuleren':'Verwijderen',onclick:()=>{profielen=profielen.filter(x=>x!==p);if(actief===p.id)actief='kaal';store.set('profielen',profielen);store.set('actief',actief);tekenProfielen();draw();openLijst();}}),
+    el('button',{className:'primary',textContent:'Bewaren',onclick:()=>{
+      Object.assign(p,{naam:naam.value.trim()||'Profiel',type:type.value,lev:levSel.value,ct:num(ct.value),incl:incl.checked,btw:btw.checked,schijf:schijf.value,extra:num(extra.value)||0,vast:num(vast.value)});
+      store.set('profielen',profielen);actief=p.id;store.set('actief',actief);tekenProfielen();draw();openLijst();}})]));
+}
+$('gear').onclick=openLijst;
+$('dlg').addEventListener('click',e=>{if(e.target===$('dlg'))$('dlg').close();});
+tekenProfielen();
 function draw(){
   if(!day) return;
   const was=rows[index] && rows[index][0];
-  rows=step===900?day.points:day.hours;
+  rows=(step===900?day.points:day.hours).map(r=>{const c=r.slice();c[1]=prijs(r[1],r[0]);return c;});
   $('quarter').setAttribute('aria-pressed',step===900);
   $('hour').setAttribute('aria-pressed',step===3600);
   svg.replaceChildren(); bars=[];index=-1;
