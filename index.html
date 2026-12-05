@@ -118,6 +118,7 @@ const SCHIJVEN = {s1:'0 t/m 10.000 kWh per jaar (huishoudens, klein zakelijk)', 
 // Opslag (inkoopvergoeding) per leverancier in ct/kWh, zoals gevonden op 2026-12-02. Altijd controleren op je eigen contract.
 const LEVERANCIERS = {
   eigen:      {naam:'Eigen opslag invullen', ct:null, incl:true, bron:''},
+  greenchoice:{naam:'Greenchoice (EnergyZero)', ct:2.242, incl:true, bron:'Greenchoice-maandfactuur van 2026-11-23, pagina 2: inkoopvergoeding € 0,02242 per kWh, bedragen incl. btw.'},
   zonneplan:  {naam:'Zonneplan', ct:2.00, incl:true, bron:'zonneplan.nl: 2 ct/kWh incl. btw (gezien 2026-12-02)'},
   nextenergy: {naam:'NextEnergy', ct:2.10, incl:true, bron:'nextenergy.nl: 2,1 ct/kWh incl. btw (gezien 2026-12-02)'},
   vandebron:  {naam:'Vandebron', ct:2.00, incl:true, bron:'vandebron.nl rekenvoorbeeld: € 0,02 per kWh, btw niet vermeld. Controleren.'},
@@ -131,43 +132,88 @@ const STD_PROFIELEN = [
   {id:'werk', naam:'Werk', type:'dynamisch', lev:'eigen', ct:null, incl:false, btw:false, schijf:'s1', extra:0}
 ];
 const store = {get(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v):d;}catch(e){return d;}}, set(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){}}};
-let profielen = store.get('profielen', STD_PROFIELEN), actief = store.get('actief', 'kaal');
+let profielen = store.get('profielen', STD_PROFIELEN), actief = store.get('actief', 'kaal'), melding = '';
+// Profielen overnemen uit een link (#profielen=...). Het deel na # gaat niet naar de server.
+(function(){
+  const m=location.hash.match(/^#profielen=([A-Za-z0-9_-]+)/); if(!m) return;
+  try{
+    const s=atob(m[1].replace(/-/g,'+').replace(/_/g,'/'));
+    const obj=JSON.parse(decodeURIComponent(escape(s)));
+    for(const p of obj.profielen||[]){ const i=profielen.findIndex(x=>x.id===p.id); if(i>=0) profielen[i]=p; else profielen.push(p); }
+    if(obj.actief && profielen.find(p=>p.id===obj.actief)) actief=obj.actief;
+    store.set('profielen',profielen); store.set('actief',actief); melding='Profielen overgenomen uit de link';
+  }catch(e){ melding='Link met profielen kon niet gelezen worden'; }
+  history.replaceState(null,'',location.pathname+location.search);
+})();
+function deelLink(){
+  const s=JSON.stringify({profielen:profielen.filter(p=>p.type!=='kaal'),actief});
+  const b=btoa(unescape(encodeURIComponent(s))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+  return location.origin+location.pathname+'#profielen='+b;
+}
 if(!profielen.find(p=>p.id===actief)) actief='kaal';
 const prof = () => profielen.find(p=>p.id===actief) || profielen[0];
 function ebVoor(t){ const y=Number(zoneDay.format(t*1000).slice(0,4)); return EB[y] || EB[Object.keys(EB).filter(k=>k<=y).pop()||2026]; }
+// Daluren: werkdagen 23:00-07:00, het hele weekend en erkende feestdagen (niet in Noord-Brabant/Limburg, daar vanaf 21:00).
+const deelFmt = new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Amsterdam',weekday:'short',hour:'2-digit',hourCycle:'h23',year:'numeric',month:'2-digit',day:'2-digit'});
+function pasen(y){const a=y%19,b=Math.floor(y/100),c=y%100,d=Math.floor(b/4),e=b%4,f=Math.floor((b+8)/25),g=Math.floor((b-f+1)/3),h=(19*a+b-d-g+15)%30,i=Math.floor(c/4),k=c%4,l=(32+2*e+2*i-h-k)%7,m=Math.floor((a+11*h+22*l)/451);return Date.UTC(y,Math.floor((h+l-7*m+114)/31)-1,((h+l-7*m+114)%31)+1);}
+function feestdag(y,mo,d){
+  const vast=['1-1','27-4','25-12','26-12']; if(vast.includes(d+'-'+mo)) return true;
+  const dag=Date.UTC(y,mo-1,d), p=pasen(y), D=86400000;
+  return [1,39,50].some(k=>dag===p+k*D);
+}
+function isDal(t){
+  const q=Object.fromEntries(deelFmt.formatToParts(t*1000).map(x=>[x.type,x.value]));
+  if(q.weekday==='Sat'||q.weekday==='Sun') return true;
+  const h=+q.hour; if(h>=23||h<7) return true;
+  return feestdag(+q.year,+q.month,+q.day);
+}
 // kaal: ct/kWh excl. btw (beurs). Resultaat in ct/kWh.
 function prijs(kaal, t){
   const p=prof();
   if(p.type==='kaal') return kaal;
-  if(p.type==='vast') return p.vast ?? kaal;
   const btw = p.btw ? 1.21 : 1;
-  let opslag = p.ct ?? 0; if(p.incl) opslag = opslag/1.21;   // opslag terugrekenen naar excl. btw
   const eb = p.schijf==='s0' ? 0 : ebVoor(t)[p.schijf||'s1']*100;
+  if(p.type==='vast'){
+    if(p.normaal==null) return p.vast ?? kaal;            // oud profiel: één bedrag alles-in
+    let lev = (p.dal!=null && isDal(t)) ? p.dal : p.normaal;
+    if(p.incl) lev = lev/1.21;
+    return (lev + eb + (p.extra||0)) * btw;
+  }
+  let opslag = p.ct ?? 0; if(p.incl) opslag = opslag/1.21;   // opslag terugrekenen naar excl. btw
   return (kaal + opslag + eb + (p.extra||0)) * btw;
 }
 function profielTekst(){
   const p=prof();
   if(p.type==='kaal') return ['Kale beursprijs','Excl. btw, energiebelasting en opslag'];
-  if(p.type==='vast') return [p.naam+' · vast tarief '+(p.vast!=null?fmt.format(p.vast)+' ct':'(nog invullen)'),'Vast tarief zoals ingevuld'];
-  const lev=LEVERANCIERS[p.lev]||LEVERANCIERS.eigen;
-  const delen=[(p.lev==='eigen'?'':lev.naam+' · ')+'opslag '+(p.ct==null?'niet ingevuld':fmt.format(p.ct)+' ct '+(p.incl?'incl.':'excl.')+' btw')];
+  const delen=[];
+  if(p.type==='vast'){
+    if(p.normaal==null) return [p.naam+' · vast tarief '+(p.vast!=null?fmt.format(p.vast)+' ct':'(nog invullen)'),'Vast tarief zoals ingevuld'];
+    delen.push('leveringstarief '+(p.dal!=null?'normaal '+fmt.format(p.normaal)+' / dal '+fmt.format(p.dal):fmt.format(p.normaal))+' ct '+(p.incl?'incl.':'excl.')+' btw');
+  } else {
+    const lev=LEVERANCIERS[p.lev]||LEVERANCIERS.eigen;
+    delen.push((!p.lev||p.lev==='eigen'?'':lev.naam+' · ')+'opslag '+(p.ct==null?'niet ingevuld':fmt.format(p.ct)+' ct '+(p.incl?'incl.':'excl.')+' btw'));
+  }
   delen.push(p.schijf==='s0'?'zonder energiebelasting':'energiebelasting '+(p.schijf==='s1'?'schijf 1':p.schijf==='s2'?'schijf 2':'schijf 3'));
   delen.push(p.btw?'incl. 21% btw':'excl. btw');
   if(p.extra) delen.push('extra '+fmt.format(p.extra)+' ct');
-  return [delen.join(' · '), (p.btw?'Incl. btw':'Excl. btw')+', energiebelasting en opslag · excl. vaste kosten, netbeheer en vermindering energiebelasting'];
+  const wat=(p.type==='vast'?'leveringstarief':'opslag');
+  return [delen.join(' · '), (p.btw?'Incl. btw, energiebelasting en '+wat:'Incl. energiebelasting en '+wat+', excl. btw')+' · excl. vaste kosten, netbeheer en vermindering energiebelasting'];
 }
 function tekenProfielen(){
   const box=$('plist'); box.replaceChildren();
   for(const p of profielen){ const b=document.createElement('button'); b.textContent=p.naam; b.setAttribute('aria-pressed',p.id===actief); b.onclick=()=>{actief=p.id;store.set('actief',actief);tekenProfielen();draw();}; box.appendChild(b); }
-  const [d,inc]=profielTekst(); $('detail').textContent=d; $('incl').textContent=inc;
-  const p=prof(); if(p.type==='dynamisch'&&p.ct==null) $('detail').textContent+=' · tik op ⚙︎ om je opslag in te vullen';
+  const [d,inc]=profielTekst(); $('detail').textContent=(melding?melding+' · ':'')+d; $('incl').textContent=inc; melding='';
+  const p=prof();
+  if((p.type==='dynamisch'&&p.ct==null)||(p.type==='vast'&&p.normaal==null&&p.vast==null)) $('detail').textContent+=' · tik op ⚙︎ om je contract in te vullen';
 }
 function el(tag,props,kids){const n=document.createElement(tag);Object.assign(n,props||{});(kids||[]).forEach(k=>n.append(k));return n;}
 function openLijst(){
   const body=$('dlgbody'); body.replaceChildren(el('h2',{textContent:'Profielen'}));
   const list=el('div',{className:'list'});
   profielen.forEach(p=>list.append(el('button',{textContent:p.naam+(p.type==='kaal'?' · kale beursprijs':''),onclick:()=>p.type==='kaal'?null:openProfiel(p)})));
-  body.append(list, el('div',{className:'note',textContent:'Profielen worden alleen op dit apparaat bewaard.'}));
+  const deel=el('button',{textContent:'Kopieer link met mijn profielen',onclick:async()=>{const l=deelLink();try{await navigator.clipboard.writeText(l);deel.textContent='Link gekopieerd';}catch(e){prompt('Kopieer deze link:',l);}}});
+  body.append(list, el('div',{className:'note',textContent:'Profielen worden alleen op dit apparaat bewaard. Met de link zet je ze in één keer over naar een ander apparaat.'}));
+  body.append(el('div',{className:'list'},[deel]));
   body.append(el('div',{className:'actions'},[
     el('button',{textContent:'+ Nieuw profiel',onclick:()=>{const p={id:'p'+Date.now(),naam:'Nieuw',type:'dynamisch',lev:'eigen',ct:null,incl:true,btw:true,schijf:'s1',extra:0};profielen.push(p);openProfiel(p,true);}}),
     el('button',{className:'primary',textContent:'Klaar',onclick:()=>$('dlg').close()})]));
@@ -176,31 +222,34 @@ function openLijst(){
 function openProfiel(p,nieuw){
   const body=$('dlgbody'); body.replaceChildren(el('h2',{textContent:'Profiel bewerken'}));
   const naam=el('input',{type:'text',value:p.naam,maxLength:16});
-  const type=el('select',{},[el('option',{value:'dynamisch',textContent:'Dynamisch contract (beursprijs + opslag)'}),el('option',{value:'vast',textContent:'Vast of variabel tarief'})]); type.value=p.type;
+  const type=el('select',{},[el('option',{value:'dynamisch',textContent:'Dynamisch contract (beursprijs + opslag)'}),el('option',{value:'vast',textContent:'Vast of variabel tarief (normaal en dal)'})]); type.value=p.type;
   const levSel=el('select',{}, Object.entries(LEVERANCIERS).map(([k,v])=>el('option',{value:k,textContent:v.naam}))); levSel.value=p.lev||'eigen';
   const ct=el('input',{type:'number',step:'0.001',inputMode:'decimal',value:p.ct??'',placeholder:'bijv. uit je contract'});
+  const normaal=el('input',{type:'number',step:'0.001',inputMode:'decimal',value:p.normaal??'',placeholder:'leveringstarief, zonder energiebelasting'});
+  const dal=el('input',{type:'number',step:'0.001',inputMode:'decimal',value:p.dal??'',placeholder:'leeg laten bij enkeltarief'});
   const incl=el('input',{type:'checkbox',checked:!!p.incl,id:'f_incl'});
   const btw=el('input',{type:'checkbox',checked:!!p.btw,id:'f_btw'});
   const schijf=el('select',{},Object.entries(SCHIJVEN).map(([k,v])=>el('option',{value:k,textContent:v}))); schijf.value=p.schijf||'s1';
   const extra=el('input',{type:'number',step:'0.001',inputMode:'decimal',value:p.extra||''});
-  const vast=el('input',{type:'number',step:'0.001',inputMode:'decimal',value:p.vast??''});
   const bron=el('div',{className:'note'});
-  const ebNote=el('div',{className:'note',textContent:'Bron: '+EB[2026].bron+'; vanaf 2027: '+EB[2027].bron+'.'});
-  const dyn=el('div',{},[el('label',{textContent:'Leverancier'}),levSel,bron,el('label',{textContent:'Opslag / inkoopvergoeding (ct per kWh)'}),ct,
-    el('div',{className:'row',style:'margin-top:6px'},[incl,el('label',{htmlFor:'f_incl',textContent:'Dit bedrag is inclusief btw'})]),
-    el('label',{textContent:'Energiebelasting'}),schijf,ebNote,
+  const dyn=el('div',{},[el('label',{textContent:'Leverancier'}),levSel,bron,el('label',{textContent:'Opslag / inkoopvergoeding (ct per kWh)'}),ct]);
+  const vst=el('div',{},[el('label',{textContent:'Leveringstarief normaal (ct per kWh)'}),normaal,el('label',{textContent:'Leveringstarief dal (ct per kWh)'}),dal,
+    el('div',{className:'note',textContent:'Vul het leveringstarief in zonder energiebelasting; die rekent de app zelf. Daluren: werkdagen 23:00–07:00, het hele weekend en feestdagen.'})]);
+  const algemeen=el('div',{},[
+    el('div',{className:'row',style:'margin-top:8px'},[incl,el('label',{htmlFor:'f_incl',textContent:'Ingevulde bedragen zijn inclusief btw'})]),
+    el('label',{textContent:'Energiebelasting'}),schijf,el('div',{className:'note',textContent:'Bron: '+EB[2026].bron+'; vanaf 2027: '+EB[2027].bron+'.'}),
     el('div',{className:'row',style:'margin-top:10px'},[btw,el('label',{htmlFor:'f_btw',textContent:'21% btw meerekenen (uit voor zakelijk, als je btw verrekent)'})]),
     el('label',{textContent:'Extra per kWh, excl. btw (optioneel, ct)'}),extra]);
-  const vst=el('div',{},[el('label',{textContent:'Tarief per kWh, alles inbegrepen (ct)'}),vast,el('div',{className:'note',textContent:'Bij een vast of variabel contract is de prijs elk kwartier hetzelfde. De grafiek wordt dan een vlakke lijn; handig om te vergelijken met de dynamische prijzen.'})]);
   const toon=()=>{dyn.hidden=type.value!=='dynamisch';vst.hidden=type.value!=='vast';const l=LEVERANCIERS[levSel.value];bron.textContent=l.bron;bron.className='note'+(/Controleren/.test(l.bron)?' warn':'');};
   levSel.onchange=()=>{const l=LEVERANCIERS[levSel.value]; if(l.ct!=null){ct.value=l.ct;incl.checked=l.incl;} toon();};
   type.onchange=toon; toon();
   const num=v=>{if(v===''||v==null)return null;const n=parseFloat(String(v).replace(',','.'));return isFinite(n)?n:null;};
-  body.append(el('label',{textContent:'Naam'}),naam,el('label',{textContent:'Soort contract'}),type,dyn,vst);
+  body.append(el('label',{textContent:'Naam'}),naam,el('label',{textContent:'Soort contract'}),type,dyn,vst,algemeen);
   body.append(el('div',{className:'actions'},[
     el('button',{textContent:nieuw?'Annuleren':'Verwijderen',onclick:()=>{profielen=profielen.filter(x=>x!==p);if(actief===p.id)actief='kaal';store.set('profielen',profielen);store.set('actief',actief);tekenProfielen();draw();openLijst();}}),
     el('button',{className:'primary',textContent:'Bewaren',onclick:()=>{
-      Object.assign(p,{naam:naam.value.trim()||'Profiel',type:type.value,lev:levSel.value,ct:num(ct.value),incl:incl.checked,btw:btw.checked,schijf:schijf.value,extra:num(extra.value)||0,vast:num(vast.value)});
+      Object.assign(p,{naam:naam.value.trim()||'Profiel',type:type.value,lev:levSel.value,ct:num(ct.value),normaal:num(normaal.value),dal:num(dal.value),incl:incl.checked,btw:btw.checked,schijf:schijf.value,extra:num(extra.value)||0});
+      if(p.normaal!=null) delete p.vast;
       store.set('profielen',profielen);actief=p.id;store.set('actief',actief);tekenProfielen();draw();openLijst();}})]));
 }
 $('gear').onclick=openLijst;
